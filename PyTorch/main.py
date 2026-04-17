@@ -8,6 +8,8 @@ from runner import train_one_epoch, validate
 import time
 import os
 import wandb
+from sklearn.utils.class_weight import compute_class_weight
+import numpy as np
 
 def main():
     start_time = time.time()
@@ -32,14 +34,54 @@ def main():
 
     device = cfg.device
     print(f"Using device: {device}")
+    
+    train_dataset = TumorDataset(
+        json_path=cfg.json_paths['train'],
+        radiomics_dir=cfg.radiomics_paths['train'],
+        clinical_path=cfg.clinical_paths['train'],
+        image_pca_dim=cfg.image_pca_dim,
+        bert_pca_dim=cfg.bert_pca_dim
+    )
+    
+    train_labels = [train_dataset.class_map[p['Overall_class']] for p in train_dataset.patients]
+    class_weights = compute_class_weight('balanced', classes=np.unique(train_labels), y=train_labels)
+    class_weights = torch.tensor(class_weights, dtype=torch.float).to(device)
+    
+    val_dataset = TumorDataset(
+        json_path=cfg.json_paths['val'],
+        radiomics_dir=cfg.radiomics_paths['val'],
+        clinical_path=cfg.clinical_paths['val'],
+        scaler=train_dataset.scaler,
+        clinical_encoder=train_dataset.clinical_encoder,
+        image_pca=train_dataset.image_pca,
+        bert_pca=train_dataset.bert_pca,
+        image_pca_dim=cfg.image_pca_dim,
+        bert_pca_dim=cfg.bert_pca_dim
+    )
+    
+    dataloaders = {}
+    
+    dataloaders['train'] = DataLoader(
+        train_dataset,
+        batch_size=cfg.batch_size,
+        shuffle=True,
+        num_workers=cfg.num_workers
+    )
+    
+    dataloaders['val'] = DataLoader(
+        val_dataset,
+        batch_size=cfg.batch_size,
+        shuffle=False,
+        num_workers=cfg.num_workers
+    )
 
     model = MultiModalClassifier(
         input_dim=cfg.input_dim,
         num_classes=cfg.num_classes
     ).to(device)
 
-    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate)
-    criterion = torch.nn.CrossEntropyLoss()
+    optimizer = torch.optim.Adam(model.parameters(), lr=cfg.learning_rate, weight_decay=cfg.weight_decay)
+    criterion = torch.nn.CrossEntropyLoss(weight=class_weights)
 
     warmup_scheduler = LinearLR(
         optimizer,
@@ -59,17 +101,6 @@ def main():
         schedulers=[warmup_scheduler, main_scheduler],
         milestones=[cfg.warmup_epochs]
     )
-
-    dataloaders = {}
-    for phase in ['train', 'val']:
-        dataset = TumorDataset(json_path=cfg.json_paths[phase])
-        shuffle_flag = True if phase == 'train' else False
-        dataloaders[phase] = DataLoader(
-            dataset,
-            batch_size=cfg.batch_size,
-            shuffle=shuffle_flag,
-            num_workers=cfg.num_workers
-        )
         
     best_f1 = 0.0
     best_epoch = -1
